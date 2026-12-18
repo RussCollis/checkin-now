@@ -285,8 +285,14 @@ final class AppModel {
         didSet { clearPreview() }
     }
     var serialsText = "" {
-        didSet { if targetKind == .serials { clearPreview() } }
+        didSet {
+            // Keep the current results while a new serial is being typed; only clear
+            // them once the finished serials differ from what was looked up.
+            if targetKind == .serials, Set(completedSerials) != previewedSerials { clearPreview() }
+        }
     }
+    /// The finished serials the current preview was built from.
+    private var previewedSerials: Set<String> = []
     var selectedGroupID: Int? {
         didSet { if targetKind == .group { clearPreview() } }
     }
@@ -367,6 +373,96 @@ final class AppModel {
             .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
+    private static let serialSeparators = CharacterSet(charactersIn: ",; \t\r\n")
+
+    /// The serial or name still being typed: the text after the last separator.
+    /// Empty once the user types a separator, which marks the entry as finished.
+    var activeSearchTerm: String {
+        guard let last = serialsText.unicodeScalars.last,
+              !Self.serialSeparators.contains(last) else { return "" }
+        return serialsText.components(separatedBy: Self.serialSeparators).last ?? ""
+    }
+
+    /// Serials the user has finished typing (followed by a separator). Used to
+    /// look Macs up automatically without treating half-typed text as a serial.
+    var completedSerials: [String] {
+        let active = activeSearchTerm.uppercased()
+        guard !active.isEmpty else { return serials }
+        // Only drop the trailing token if it doesn't also appear earlier as a finished entry.
+        let earlier = serialsText.dropLast(activeSearchTerm.count)
+            .components(separatedBy: Self.serialSeparators)
+            .map { $0.uppercased() }
+        return earlier.contains(active) ? serials : serials.filter { $0 != active }
+    }
+
+    /// Live search results for `activeSearchTerm`.
+    var searchSuggestions: [ComputerSummary] = []
+    /// The entry the suggestions are for: the text being typed, or a partial
+    /// serial that Look Up couldn't match exactly.
+    var suggestionTerm = ""
+    var isSearching = false
+
+    /// Searches Jamf Pro for Macs whose name or serial contains the term being typed.
+    func searchActiveTerm() async {
+        let term = activeSearchTerm.trimmingCharacters(in: .whitespaces)
+        guard isConfigured, targetKind == .serials, term.count >= 2 else {
+            searchSuggestions = []
+            return
+        }
+        isSearching = true
+        defer { isSearching = false }
+        do {
+            let results = try await makeClient().searchComputers(matching: term)
+            // Ignore results if the user kept typing while the request was in flight.
+            guard !Task.isCancelled, term == activeSearchTerm.trimmingCharacters(in: .whitespaces) else { return }
+            let already = Set(completedSerials)
+            suggestionTerm = term
+            searchSuggestions = results.filter { !$0.serial.isEmpty && !already.contains($0.serial.uppercased()) }
+        } catch {
+            if !Task.isCancelled { searchSuggestions = [] }
+        }
+    }
+
+    /// Replaces the term being typed with the chosen Mac's serial and starts a new line.
+    func addSuggestion(_ computer: ComputerSummary) {
+        if !activeSearchTerm.isEmpty, activeSearchTerm.uppercased() == suggestionTerm.uppercased() {
+            serialsText = String(serialsText.dropLast(activeSearchTerm.count)) + computer.serial + "\n"
+        } else {
+            replaceEntry(suggestionTerm, with: computer.serial)
+        }
+        searchSuggestions = []
+        suggestionTerm = ""
+    }
+
+    /// Swaps one entry in the serials list for a full serial, one serial per line.
+    private func replaceEntry(_ entry: String, with serial: String) {
+        let target = entry.uppercased()
+        var list = serials.map { $0 == target ? serial.uppercased() : $0 }
+        var seen = Set<String>()
+        list = list.filter { seen.insert($0).inserted }
+        serialsText = list.joined(separator: "\n") + "\n"
+    }
+
+    /// For entries with no exact serial match, searches names and serials for
+    /// partial matches. A single match replaces the entry; several are offered
+    /// as suggestions. Returns true if the serials text changed.
+    private func expandPartialSerials(_ notFound: [String], with client: JamfClient) async -> Bool {
+        var changed = false
+        for entry in notFound where entry.count >= 2 {
+            guard let matches = try? await client.searchComputers(matching: entry) else { continue }
+            let usable = matches.filter { !$0.serial.isEmpty }
+            if usable.count == 1 {
+                replaceEntry(entry, with: usable[0].serial)
+                append(.info, "Matched “\(entry)” to \(usable[0].name) (\(usable[0].serial))")
+                changed = true
+            } else if usable.count > 1, searchSuggestions.isEmpty {
+                suggestionTerm = entry
+                searchSuggestions = usable
+            }
+        }
+        return changed
+    }
+
     var hasTarget: Bool {
         targetKind == .serials ? !serials.isEmpty : selectedGroupID != nil
     }
@@ -398,6 +494,7 @@ final class AppModel {
     }
 
     private func clearPreview() {
+        previewedSerials = []
         preview = []
         previewNotFound = []
         hasPreview = false
@@ -465,10 +562,16 @@ final class AppModel {
         isLoadingPreview = true
         defer { isLoadingPreview = false }
         do {
-            let resolved = try await resolveTargets(with: makeClient())
+            let client = try makeClient()
+            var resolved = try await resolveTargets(with: client)
+            if targetKind == .serials, !resolved.notFound.isEmpty,
+               await expandPartialSerials(resolved.notFound, with: client) {
+                resolved = try await resolveTargets(with: client)
+            }
             preview = resolved.macs
             previewNotFound = resolved.notFound
             hasPreview = true
+            previewedSerials = targetKind == .serials ? Set(serials) : []
             if var current = run {
                 let fresh = Dictionary(resolved.macs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 for index in current.macs.indices {
@@ -497,6 +600,7 @@ final class AppModel {
             preview = macs
             previewNotFound = notFound
             hasPreview = true
+            previewedSerials = targetKind == .serials ? Set(serials) : []
 
             for serial in notFound {
                 append(.warning, "No computer in Jamf Pro with serial \(serial)")

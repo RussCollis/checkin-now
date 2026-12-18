@@ -289,6 +289,36 @@ final class JamfClient {
         }
     }
 
+    /// Finds computers whose name or serial number contains `term` (case-insensitive),
+    /// for search-as-you-type suggestions. Uses RSQL wildcards on the Jamf Pro API.
+    func searchComputers(matching term: String, limit: Int = 8) async throws -> [ComputerSummary] {
+        struct Response: Decodable {
+            struct Item: Decodable {
+                struct General: Decodable { let name: String? }
+                struct Hardware: Decodable { let serialNumber: String? }
+                let id: String
+                let general: General?
+                let hardware: Hardware?
+            }
+            let results: [Item]
+        }
+        // Drop characters that would break out of the quoted RSQL value.
+        let safe = term.filter { !"\"\\*".contains($0) }
+        guard !safe.isEmpty else { return [] }
+        let response = try await getJSON(Response.self, path: "api/v1/computers-inventory", query: [
+            ("section", "GENERAL"),
+            ("section", "HARDWARE"),
+            ("page", "0"),
+            ("page-size", String(limit)),
+            ("sort", "general.name:asc"),
+            ("filter", "general.name==\"*\(safe)*\",hardware.serialNumber==\"*\(safe)*\""),
+        ])
+        return response.results.compactMap { item in
+            guard let id = Int(item.id) else { return nil }
+            return ComputerSummary(id: id, name: item.general?.name ?? "Computer \(id)", serial: item.hardware?.serialNumber ?? "")
+        }
+    }
+
     /// Fetches last check-in and inventory times for many computers, 100 per request,
     /// using the Jamf Pro API inventory endpoint.
     func computerStatuses(ids: [Int]) async throws -> [ComputerStatus] {

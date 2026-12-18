@@ -291,9 +291,32 @@ private struct ControlColumn: View {
                                     .background(Theme.panelBar, in: RoundedRectangle(cornerRadius: 6))
                                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.border))
                                     .accessibilityLabel("Serial numbers")
+                                    .task(id: model.activeSearchTerm) {
+                                        // Debounce: wait for a pause in typing before searching.
+                                        try? await Task.sleep(for: .milliseconds(350))
+                                        guard !Task.isCancelled else { return }
+                                        await model.searchActiveTerm()
+                                    }
+                                    .task(id: model.completedSerials) {
+                                        // Look finished serials up automatically, without the button.
+                                        guard !model.completedSerials.isEmpty,
+                                              model.activeSearchTerm.isEmpty,
+                                              !model.hasPreview else { return }
+                                        try? await Task.sleep(for: .milliseconds(600))
+                                        guard !Task.isCancelled else { return }
+                                        await model.loadPreview()
+                                    }
+                                if !model.searchSuggestions.isEmpty || (model.isSearching && model.activeSearchTerm.count >= 2) {
+                                    SearchSuggestions(
+                                        term: model.suggestionTerm.isEmpty ? model.activeSearchTerm : model.suggestionTerm,
+                                        suggestions: model.searchSuggestions,
+                                        isSearching: model.isSearching,
+                                        onSelect: { model.addSuggestion($0) }
+                                    )
+                                }
                                 HStack {
                                     Text(model.serials.isEmpty
-                                         ? "One per line, or comma separated"
+                                         ? "Type a serial or Mac name to search"
                                          : "\(model.serials.count) serial number\(model.serials.count == 1 ? "" : "s")")
                                         .font(.system(size: 12))
                                         .foregroundStyle(.secondary)
@@ -714,6 +737,67 @@ struct LogRow: View {
         case .warning: Theme.orange
         case .error: Theme.red
         }
+    }
+}
+
+/// Live matches for the serial or Mac name being typed. Clicking one adds its serial.
+private struct SearchSuggestions: View {
+    let term: String
+    let suggestions: [ComputerSummary]
+    let isSearching: Bool
+    let onSelect: (ComputerSummary) -> Void
+    @State private var hovered: Int?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                Text("Matches for “\(term)”")
+                Spacer()
+                if isSearching { ProgressView().controlSize(.mini) }
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+
+            if suggestions.isEmpty {
+                Text(isSearching ? "Searching…" : "No Macs match")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 8)
+            } else {
+                ForEach(suggestions, id: \.id) { computer in
+                    Button { onSelect(computer) } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "desktopcomputer")
+                                .foregroundStyle(Theme.link)
+                            Text(computer.name)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 8)
+                            Text(computer.serial)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        .font(.system(size: 12))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(hovered == computer.id ? Theme.rowHighlight : .clear)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovered = $0 ? computer.id : (hovered == computer.id ? nil : hovered) }
+                    .accessibilityLabel("Add \(computer.name), serial \(computer.serial)")
+                }
+            }
+        }
+        .background(Theme.panel, in: RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.border))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .transition(.opacity.combined(with: .move(edge: .top)))
     }
 }
 
